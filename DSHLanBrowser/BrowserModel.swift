@@ -36,7 +36,6 @@ final class BrowserModel: NSObject, ObservableObject {
     private var badCount = 0
     private var watchdog: Timer?
     private var timeoutTimer: Timer?
-    private var pendingFileCompletion: (([URL]?) -> Void)?
     private var downloadPaths: [ObjectIdentifier: URL] = [:]
     private var previewURL: URL?
 
@@ -54,6 +53,7 @@ final class BrowserModel: NSObject, ObservableObject {
         super.init()
 
         controller.add(self, name: "dshBridge")
+        controller.add(self, name: "dshFileBridge")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -206,10 +206,41 @@ final class BrowserModel: NSObject, ObservableObject {
 
     // MARK: - 文件选择
 
-    private func finishFileSelection(_ urls: [URL]?) {
-        let callback = pendingFileCompletion
-        pendingFileCompletion = nil
-        callback?(urls)
+    private func handlePickedURLs(_ urls: [URL]?) {
+        guard let urls = urls, let first = urls.first else {
+            clearPendingFileInput()
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self, let data = try? Data(contentsOf: first) else {
+                DispatchQueue.main.async { self?.clearPendingFileInput() }
+                return
+            }
+            let name = first.lastPathComponent.isEmpty ? "file" : first.lastPathComponent
+            var mime = "application/octet-stream"
+            if let type = UTType(filenameExtension: first.pathExtension),
+               let preferred = type.preferredMIMEType {
+                mime = preferred
+            }
+            let b64 = data.base64EncodedString()
+            let js = "window.__dshFillFileInput(\(self.jsString(name)), \(self.jsString(mime)), \(self.jsString(b64)));"
+            DispatchQueue.main.async {
+                self.webView.evaluateJavaScript(js, completionHandler: nil)
+            }
+        }
+    }
+
+    private func clearPendingFileInput() {
+        webView.evaluateJavaScript("window.__dshPendingFileInput=null;", completionHandler: nil)
+    }
+
+    private func jsString(_ value: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [value]),
+           let text = String(data: data, encoding: .utf8),
+           text.count >= 2 {
+            return String(text.dropFirst().dropLast())
+        }
+        return "\"\""
     }
 
     private func present(_ viewController: UIViewController) {
@@ -247,7 +278,7 @@ final class BrowserModel: NSObject, ObservableObject {
     private func presentCamera() {
         guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
             toast("当前设备没有可用相机")
-            finishFileSelection(nil)
+            clearPendingFileInput()
             return
         }
         let picker = UIImagePickerController()
@@ -454,21 +485,20 @@ extension BrowserModel: WKUIDelegate {
         return nil
     }
 
-    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
-                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
-        pendingFileCompletion = completionHandler
+    /// 文件选择走 JS 桥接（见 BootScript），不依赖 WKOpenPanelParameters。
+    func presentFileSourceSheet(multiple: Bool) {
         let sheet = UIAlertController(title: "上传方式选择", message: nil, preferredStyle: .actionSheet)
         sheet.addAction(UIAlertAction(title: "手机相册", style: .default) { [weak self] _ in
-            self?.presentPhotoPicker(multiple: parameters.allowsMultipleSelection)
+            self?.presentPhotoPicker(multiple: multiple)
         })
         sheet.addAction(UIAlertAction(title: "相机拍照", style: .default) { [weak self] _ in
             self?.presentCamera()
         })
         sheet.addAction(UIAlertAction(title: "文件管理器", style: .default) { [weak self] _ in
-            self?.presentDocumentPicker(multiple: parameters.allowsMultipleSelection)
+            self?.presentDocumentPicker(multiple: multiple)
         })
         sheet.addAction(UIAlertAction(title: "取消", style: .cancel) { [weak self] _ in
-            self?.finishFileSelection(nil)
+            self?.clearPendingFileInput()
         })
         present(sheet)
     }
@@ -481,7 +511,7 @@ extension BrowserModel: PHPickerViewControllerDelegate {
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
         guard !results.isEmpty else {
-            finishFileSelection(nil)
+            clearPendingFileInput()
             return
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -512,7 +542,7 @@ extension BrowserModel: PHPickerViewControllerDelegate {
                 }
             }
             group.notify(queue: .main) {
-                self?.finishFileSelection(urls)
+                self?.handlePickedURLs(urls)
             }
         }
     }
@@ -527,22 +557,22 @@ extension BrowserModel: UIImagePickerControllerDelegate, UINavigationControllerD
         picker.dismiss(animated: true)
         guard let image = info[.originalImage] as? UIImage,
               let data = image.jpegData(compressionQuality: 0.9) else {
-            finishFileSelection(nil)
+            clearPendingFileInput()
             return
         }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("dsh-camera-\(UUID().uuidString).jpg")
         do {
             try data.write(to: url)
-            finishFileSelection([url])
+            handlePickedURLs([url])
         } catch {
-            finishFileSelection(nil)
+            clearPendingFileInput()
         }
     }
 
     func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
         picker.dismiss(animated: true)
-        finishFileSelection(nil)
+        clearPendingFileInput()
     }
 }
 
@@ -551,11 +581,11 @@ extension BrowserModel: UIImagePickerControllerDelegate, UINavigationControllerD
 extension BrowserModel: UIDocumentPickerDelegate {
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        finishFileSelection(urls)
+        handlePickedURLs(urls)
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-        finishFileSelection(nil)
+        clearPendingFileInput()
     }
 }
 
@@ -565,6 +595,13 @@ extension BrowserModel: WKScriptMessageHandler {
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
+        if message.name == "dshFileBridge" {
+            guard let body = message.body as? [String: Any],
+                  (body["type"] as? String) == "pickFile" else { return }
+            let multiple = (body["multiple"] as? Bool) ?? false
+            presentFileSourceSheet(multiple: multiple)
+            return
+        }
         guard message.name == "dshBridge",
               let body = message.body as? [String: Any],
               let type = body["type"] as? String else { return }

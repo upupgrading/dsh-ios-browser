@@ -97,6 +97,37 @@ try{window.webkit.messageHandlers.dshBridge.postMessage({type:'pdfFailed',href:h
 }
 }else{window.__dshPdfPrompted=false;}
 }catch(e){}},3000);}catch(e){}
+try{
+window.__dshFileBridgeInstalled=true;
+document.addEventListener('click',function(e){
+try{
+var t=e.target;
+while(t&&t.tagName!=='INPUT'){t=t.parentElement;}
+if(!t||t.type!=='file')return;
+e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();
+window.__dshPendingFileInput=t;
+var accept=t.getAttribute('accept')||'';
+var multiple=t.hasAttribute('multiple');
+try{window.webkit.messageHandlers.dshFileBridge.postMessage({type:'pickFile',accept:accept,multiple:multiple});}catch(x){}
+}catch(x){}
+},true);
+window.__dshFillFileInput=function(name,type,b64){
+try{
+var inp=window.__dshPendingFileInput;
+if(!inp){return false;}
+var bin=atob(b64);
+var arr=new Uint8Array(bin.length);
+for(var i=0;i<bin.length;i++){arr[i]=bin.charCodeAt(i);}
+var file=new File([arr],name,{type:type||'application/octet-stream'});
+var dt=new DataTransfer();
+dt.items.add(file);
+inp.files=dt.files;
+inp.dispatchEvent(new Event('change',{bubbles:true}));
+window.__dshPendingFileInput=null;
+return true;
+}catch(e){try{console.error('[DSH-IOS] fill file failed: '+e);}catch(x){}return false;}
+};
+}catch(e){}
 try{console.log('[DSH-IOS] boot ua='+navigator.userAgent+' onLine='+navigator.onLine);}catch(e){}
 })();
 """#
